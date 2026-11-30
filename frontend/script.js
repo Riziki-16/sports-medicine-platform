@@ -16,113 +16,115 @@ form.addEventListener("submit", async function(event) {
     const sport = document.getElementById("sport").value;
     const country = document.getElementById("country").value;
 
-    if (medicine === "") {
-        alert("Please enter a medicine or substance.");
+    
+if (medicine === "") {
+    alert("Please enter a medicine or substance.");
+    return;
+}
+
+try {
+
+    const response = await fetch(
+        `https://clean-sport-kenya-api.onrender.com/search?medicine=${encodeURIComponent(medicine)}&sport=${encodeURIComponent(sport)}&country=${encodeURIComponent(country)}&userType=${encodeURIComponent(userTypeValue)}`
+    );
+
+    const data = await response.json();
+
+    console.log("Search results:", data);
+
+    if (!response.ok) {
+        throw new Error(data.error || "Medicine search failed.");
+    }
+
+    const medicineResults = data.results || [];
+
+    if (medicineResults.length === 0) {
+
+        results.innerHTML = `
+            <p><strong>Total Results:</strong> 0</p>
+            <p>No results found.</p>
+        `;
+
         return;
     }
 
-    try {
+    let output = `
+        <p>
+            <strong>Total Results:</strong>
+            ${medicineResults.length}
+        </p>
 
-        const response = await fetch(
-            `https://clean-sport-kenya-api.onrender.com/search?medicine=${encodeURIComponent(medicine)}&sport=${encodeURIComponent(sport)}&country=${encodeURIComponent(country)}&userType=${encodeURIComponent(userTypeValue)}`
-        );
+        <div class="formulation-list">
 
-        const data = await response.json();
+            <div class="formulation-title">
+                Formulation Name
+            </div>
+    `;
 
-        console.log("Search results:", data);
+    const displayedFormulations = new Set();
+    let formulationIndex = 0;
 
-        if (!response.ok) {
-            throw new Error(data.error || "Medicine search failed.");
-        }
+    const originalSearchTerm = medicine.toLowerCase();
 
-        const medicineResults = data.results || [];
+    medicineResults.forEach(function(result) {
 
-        if (medicineResults.length === 0) {
+        const name =
+            result.medicine_name ||
+            result.ingredient ||
+            result.search_for;
 
-            results.innerHTML = `
-                <p><strong>Total Results:</strong> 0</p>
-                <p>No results found.</p>
-            `;
-
+        if (!name || displayedFormulations.has(name)) {
             return;
         }
 
-        let output = `
-            <p>
-                <strong>Total Results:</strong>
-                ${medicineResults.length}
-            </p>
+        displayedFormulations.add(name);
+        formulationIndex++;
 
-            <div class="formulation-list">
+        const brandNames = typeof result.brand_names === "string"
+            ? result.brand_names.split(",").map(n => n.trim())
+            : [];
 
-                <div class="formulation-title">
-                    Formulation Name
-                </div>
+        const otherNamesList = typeof result.other_names === "string"
+            ? result.other_names.split(",").map(n => n.trim())
+            : [];
+
+        const allNames = [...brandNames, ...otherNamesList];
+
+        const matchedName = allNames.find(
+            n => n.toLowerCase() === originalSearchTerm
+        );
+
+        const detailIngredient = matchedName || name;
+
+        output += `
+            <a
+                class="formulation-item"
+                href="detail.html?ingredient=${encodeURIComponent(detailIngredient)}&sport=${encodeURIComponent(sport)}&country=${encodeURIComponent(country)}"
+            >
+                ${formulationIndex}. ${name}
+            </a>
         `;
 
-        const displayedFormulations = new Set();
-        let formulationIndex = 0;
+    });
 
-        const originalSearchTerm = medicine.toLowerCase();
+    output += `</div>`;
 
-        medicineResults.forEach(function(result) {
+    results.innerHTML = output;
 
-            const name =
-                result.medicine_name ||
-                result.ingredient ||
-                result.search_for;
+} catch (error) {
 
-            if (!name || displayedFormulations.has(name)) {
-                return;
-            }
+    console.log("Search error:", error);
 
-            displayedFormulations.add(name);
-            formulationIndex++;
+    results.innerHTML = `
+        <p>
+            <strong>
+                Error connecting to the medicine database.
+            </strong>
+        </p>
+        <p>${error.message}</p>
+    `;
 
-            const brandNames = typeof result.brand_names === "string"
-                ? result.brand_names.split(",").map(n => n.trim())
-                : [];
-
-            const otherNamesList = typeof result.other_names === "string"
-                ? result.other_names.split(",").map(n => n.trim())
-                : [];
-
-            const allNames = [...brandNames, ...otherNamesList];
-
-            const matchedName = allNames.find(
-                n => n.toLowerCase() === originalSearchTerm
-            );
-
-            const detailIngredient = matchedName || name;
-
-            output += `
-                <a
-                    class="formulation-item"
-                    href="detail.html?ingredient=${encodeURIComponent(detailIngredient)}&sport=${encodeURIComponent(sport)}&country=${encodeURIComponent(country)}"
-                >
-                    ${formulationIndex}. ${name}
-                </a>
-            `;
-
-        });
-
-        output += `</div>`;
-
-        results.innerHTML = output;
-
-    } catch (error) {
-
-        console.log("Search error:", error);
-
-        results.innerHTML = `
-            <p>
-                <strong>
-                    Error connecting to the medicine database.
-                </strong>
-            </p>
-        `;
-
-    }
+}
 
 });
 
