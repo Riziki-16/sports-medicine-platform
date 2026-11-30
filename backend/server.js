@@ -45,15 +45,54 @@ async function getOcrWorker() {
 // Queue scans so one worker handles one image at a time.
 function recognizeImage(imageBuffer) {
     const task = ocrQueue.then(async () => {
-    try {
-        const worker = await getOcrWorker();
-        return await worker.recognize(imageBuffer);
+        try {
+            const worker = await getOcrWorker();
 
-    } catch (error) {
-        ocrWorkerPromise = null;
-        throw error;
-    }
-});
+            await worker.setParameters({
+                tessedit_pageseg_mode: "6",
+                preserve_interword_spaces: "1"
+            });
+
+            const firstResult = await worker.recognize(imageBuffer);
+            const firstText = String(firstResult.data.text || "").trim();
+            const firstConfidence = Number(firstResult.data.confidence) || 0;
+
+            // Try a second reading when the first result is weak.
+            if (firstText.length < 4 || firstConfidence < 35) {
+                await worker.setParameters({
+                    tessedit_pageseg_mode: "11",
+                    preserve_interword_spaces: "1"
+                });
+
+                const secondResult = await worker.recognize(imageBuffer);
+                const secondText = String(secondResult.data.text || "").trim();
+                const secondConfidence = Number(secondResult.data.confidence) || 0;
+
+                if (
+                    secondText.length > firstText.length ||
+                    secondConfidence > firstConfidence
+                ) {
+                    await worker.setParameters({
+                        tessedit_pageseg_mode: "6",
+                        preserve_interword_spaces: "1"
+                    });
+
+                    return secondResult;
+                }
+            }
+
+            await worker.setParameters({
+                tessedit_pageseg_mode: "6",
+                preserve_interword_spaces: "1"
+            });
+
+            return firstResult;
+
+        } catch (error) {
+            ocrWorkerPromise = null;
+            throw error;
+        }
+    });
 
     ocrQueue = task.then(
         () => undefined,
@@ -64,7 +103,6 @@ function recognizeImage(imageBuffer) {
 }
 
 // IMAGE UPLOAD CONFIGURATION
-
 
 const upload = multer({
     storage: multer.memoryStorage(),
@@ -79,7 +117,6 @@ const upload = multer({
         }
     }
 });
-
 
 // MEDICINE IMAGES
 
@@ -157,7 +194,6 @@ app.get("/find-image", async function (req, res) {
 
 // DATABASE CONNECTION
 
-
 const db = mysql.createPool({
     host: process.env.DB_HOST,
     user: process.env.DB_USER,
@@ -176,16 +212,13 @@ app.get("/", function (req, res) {
     res.send("Sports Medicine API is running!");
 });
 
-
 // OCR TEXT NORMALIZATION
-
 
 function normalizeMedicineName(name) {
     return String(name || "")
         .toLowerCase()
         .replace(/[^a-z0-9]/g, "");
 }
-
 
 // LEVENSHTEIN DISTANCE
 // Used to identify possible OCR spelling errors
@@ -273,7 +306,6 @@ async function getKnownMedicineNames() {
 
     return knownMedicineNamesCache;
 }
-
 
 // FIND MEDICINE NAME FROM OCR TEXT
 
@@ -405,79 +437,73 @@ async function findMedicineName(ocrText, lines) {
         ].slice(0, 5)
     };
 }
-
 // MEDICINE IMAGE TEXT RECOGNITION
 
 app.post("/ocr", upload.single("medicineImage"), async function (req, res) {
 
     const requestStarted = Date.now();
 
+    if (!req.file) {
+        return res.status(400).json({
+            success: false,
+            error: "Please capture a medicine image."
+        });
+    }
+
+    console.log("Starting OCR recognition...");
+    console.log("Uploaded image size:", req.file.size, "bytes");
+
+    let text = "";
+    let confidence = 0;
+    let lines = [];
+
+    // STEP 1: READ THE TEXT FROM THE IMAGE
     try {
-
-        if (!req.file) {
-            return res.status(400).json({
-                success: false,
-                error: "Please capture a medicine image."
-            });
-        }
-
-        console.log("Starting OCR recognition...");
-
-        console.log(
-            "Uploaded image size:",
-            req.file.size,
-            "bytes"
-        );
-
-        // START OCR
         const ocrStarted = Date.now();
 
         const result = await recognizeImage(req.file.buffer);
 
         const ocrFinished = Date.now();
 
-        const text = String(result.data.text || "").trim();
-
-        const confidence = Number(result.data.confidence) || 0;
-
-        const lines = result.data.lines || [];
+        text = String(result.data.text || "").trim();
+        confidence = Number(result.data.confidence) || 0;
+        lines = result.data.lines || [];
 
         console.log("OCR EXTRACTED TEXT:", text);
-
         console.log("OCR CONFIDENCE:", confidence);
+        console.log("OCR INDIVIDUAL LINES:", lines.map(line => line.text));
 
         console.log(
-            "OCR INDIVIDUAL LINES:",
-            lines.map(line => line.text)
+            "OCR recognition time:",
+            ((ocrFinished - ocrStarted) / 1000).toFixed(2),
+            "seconds"
         );
 
-        if (!text) {
+    } catch (error) {
+        console.error("Tesseract recognition error:", error);
 
-            return res.status(422).json({
-                success: false,
-                error: "No readable text found. Please take another picture."
-            });
+        return res.status(500).json({
+            success: false,
+            error: "The image could not be processed. Please try taking another picture."
+        });
+    }
 
-        }
+    if (!text) {
+        return res.status(422).json({
+            success: false,
+            error: "No readable text found. Please take another picture with the medicine label clear and close to the camera."
+        });
+    }
 
-        // FIND MEDICINE NAME
+    // STEP 2: MATCH THE READ TEXT AGAINST MEDICINES IN THE DATABASE
+    try {
         const matchingStarted = Date.now();
 
         const identification = await findMedicineName(text, lines);
 
         const matchingFinished = Date.now();
 
-        console.log(
-            "OCR MEDICINE IDENTIFICATION:",
-            identification
-        );
-
-        // PERFORMANCE TIMINGS
-        console.log(
-            "OCR recognition time:",
-            ((ocrFinished - ocrStarted) / 1000).toFixed(2),
-            "seconds"
-        );
+        console.log("OCR MEDICINE IDENTIFICATION:", identification);
 
         console.log(
             "Medicine matching time:",
@@ -492,33 +518,28 @@ app.post("/ocr", upload.single("medicineImage"), async function (req, res) {
         );
 
         return res.json({
-
             success: true,
-
             extractedText: text,
-
             suggestedName: identification.suggestedName,
-
             candidates: identification.candidates,
-
             confidence: confidence
-
         });
 
     } catch (error) {
+        console.error("Medicine database matching error:", error);
 
-        console.error("OCR ERROR:", error);
-
-        return res.status(500).json({
+        return res.status(503).json({
             success: false,
-            error: "Unable to read medicine image."
+            extractedText: text,
+            confidence: confidence,
+            error: "The image text was read, but the medicine database could not be checked. Please try again."
         });
-
     }
 
 });
-// MEDICINE SEARCH
 
+
+// MEDICINE SEARCH
 
 app.get("/search", async function (req, res) {
 
@@ -842,10 +863,7 @@ GROUP BY
         });
     }
 });
-
-
 // ERROR HANDLER
-
 
 app.use(function (error, req, res, next) {
 
@@ -866,6 +884,7 @@ app.use(function (error, req, res, next) {
 
 
 // START SERVER
+
 app.listen(PORT, () => {
 
     console.log(`Server is running on port ${PORT}`);
