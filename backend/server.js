@@ -15,6 +15,54 @@ app.use(express.json());
 
 const PORT = process.env.PORT || 3000;
 
+// REUSE ONE TESSERACT WORKER
+
+let ocrWorkerPromise = null;
+let ocrQueue = Promise.resolve();
+
+async function getOcrWorker() {
+    if (!ocrWorkerPromise) {
+        ocrWorkerPromise = createWorker("eng")
+            .then(async (worker) => {
+                await worker.setParameters({
+                    tessedit_pageseg_mode: "6",
+                    preserve_interword_spaces: "1"
+                });
+
+                console.log("Tesseract OCR worker is ready.");
+
+                return worker;
+            })
+            .catch((error) => {
+                ocrWorkerPromise = null;
+                throw error;
+            });
+    }
+
+    return ocrWorkerPromise;
+}
+
+// Queue scans so one worker handles one image at a time.
+function recognizeImage(imageBuffer) {
+    const task = ocrQueue.then(async () => {
+    try {
+        const worker = await getOcrWorker();
+        return await worker.recognize(imageBuffer);
+
+    } catch (error) {
+        ocrWorkerPromise = null;
+        throw error;
+    }
+});
+
+    ocrQueue = task.then(
+        () => undefined,
+        () => undefined
+    );
+
+    return task;
+}
+
 // IMAGE UPLOAD CONFIGURATION
 
 
@@ -172,44 +220,67 @@ function levenshteinDistance(a, b) {
     return matrix[b.length][a.length];
 }
 
-// FIND MEDICINE NAME FROM OCR TEXT
-// Checks medicines, brands and alternative names
+// CACHE MEDICINE NAMES
 
+let knownMedicineNamesCache = null;
+let knownMedicineNamesCacheTime = 0;
 
-async function findMedicineName(ocrText, lines) {
+const MEDICINE_NAMES_CACHE_TTL = 5 * 60 * 1000;
 
-    // Get medicine names from all relevant database tables
+async function getKnownMedicineNames() {
+
+    const now = Date.now();
+
+    if (
+        knownMedicineNamesCache &&
+        now - knownMedicineNamesCacheTime < MEDICINE_NAMES_CACHE_TTL
+    ) {
+        return knownMedicineNamesCache;
+    }
+
     const [knownNames] = await db.query(`
 
         SELECT medicine_name AS name, 'medicine' AS source
         FROM medicines
         WHERE medicine_name IS NOT NULL
-          AND TRIM(medicine_name) <> ''
+        AND TRIM(medicine_name) <> ''
 
         UNION ALL
 
         SELECT brand_name AS name, 'brand' AS source
         FROM brands
         WHERE brand_name IS NOT NULL
-          AND TRIM(brand_name) <> ''
+        AND TRIM(brand_name) <> ''
 
         UNION ALL
 
         SELECT other_name AS name, 'substance name' AS source
         FROM substance_names
         WHERE other_name IS NOT NULL
-          AND TRIM(other_name) <> ''
+        AND TRIM(other_name) <> ''
 
         UNION ALL
 
         SELECT sub_chemical_name AS name, 'sub-chemical name' AS source
         FROM sub_chemical_names
         WHERE sub_chemical_name IS NOT NULL
-          AND TRIM(sub_chemical_name) <> ''
+        AND TRIM(sub_chemical_name) <> ''
 
     `);
 
-    // Combine the full OCR text and individual lines
+    knownMedicineNamesCache = knownNames;
+    knownMedicineNamesCacheTime = now;
+
+    return knownMedicineNamesCache;
+}
+
+
+// FIND MEDICINE NAME FROM OCR TEXT
+
+async function findMedicineName(ocrText, lines) {
+
+    const knownNames = await getKnownMedicineNames();
+
     const lineText = (lines || [])
         .map(line => line.text || "")
         .join(" ");
@@ -217,6 +288,8 @@ async function findMedicineName(ocrText, lines) {
     const fullText = `${ocrText || ""} ${lineText}`;
 
     const normalizedText = normalizeMedicineName(fullText);
+
+    const words = fullText.toLowerCase().match(/[a-z0-9]+/g) || [];
 
     console.log("FULL OCR TEXT:", fullText);
 
@@ -227,35 +300,33 @@ async function findMedicineName(ocrText, lines) {
         )
     );
 
-    // Remove duplicate names
     const uniqueNames = new Map();
 
     knownNames.forEach(item => {
 
         const originalName = String(item.name || "").trim();
+
         const normalizedName = normalizeMedicineName(originalName);
 
-        if (normalizedName.length >= 3) {
-
-            if (!uniqueNames.has(normalizedName)) {
-                uniqueNames.set(normalizedName, {
-                    name: originalName,
-                    normalized: normalizedName,
-                    source: item.source
-                });
-            }
+        if (
+            normalizedName.length >= 3 &&
+            !uniqueNames.has(normalizedName)
+        ) {
+            uniqueNames.set(normalizedName, {
+                name: originalName,
+                normalized: normalizedName,
+                source: item.source
+            });
         }
     });
 
     const exactMatches = [];
     const possibleMatches = [];
 
-    // Check every database name against the OCR text
     for (const item of uniqueNames.values()) {
 
         const normalizedName = item.normalized;
 
-        // Exact name found in OCR text
         if (normalizedText.includes(normalizedName)) {
 
             exactMatches.push({
@@ -267,18 +338,18 @@ async function findMedicineName(ocrText, lines) {
             continue;
         }
 
-        // Check individual OCR words and nearby word groups
-        const words = fullText
-            .toLowerCase()
-            .match(/[a-z0-9]+/g) || [];
-
         let closestDistance = Infinity;
 
         for (let i = 0; i < words.length; i++) {
 
-            for (let size = 1; size <= 4 && i + size <= words.length; size++) {
+            for (
+                let size = 1;
+                size <= 4 && i + size <= words.length;
+                size++
+            ) {
 
                 const phrase = words.slice(i, i + size).join("");
+
                 const distance = levenshteinDistance(
                     normalizedName,
                     phrase
@@ -290,8 +361,6 @@ async function findMedicineName(ocrText, lines) {
             }
         }
 
-        // Only show close matches as candidates.
-        // Do not automatically treat them as confirmed medicines.
         const allowedErrors = normalizedName.length >= 8 ? 2 : 1;
 
         if (
@@ -312,7 +381,6 @@ async function findMedicineName(ocrText, lines) {
         }
     }
 
-    // Remove duplicate exact matches
     const uniqueExactMatches = [
         ...new Map(
             exactMatches.map(item => [
@@ -322,16 +390,15 @@ async function findMedicineName(ocrText, lines) {
         ).values()
     ];
 
-    // Sort possible matches by similarity
     possibleMatches.sort((a, b) => b.score - a.score);
 
-    // Only return a suggested name when an exact match exists
     const suggestedName = uniqueExactMatches.length > 0
         ? uniqueExactMatches[0].name
         : "";
 
     return {
         suggestedName: suggestedName,
+
         candidates: [
             ...uniqueExactMatches,
             ...possibleMatches
@@ -339,12 +406,11 @@ async function findMedicineName(ocrText, lines) {
     };
 }
 
-// MEDICINE IMAGE TEXT RECOGNITION (OCR)
-
+// MEDICINE IMAGE TEXT RECOGNITION
 
 app.post("/ocr", upload.single("medicineImage"), async function (req, res) {
 
-    let worker;
+    const requestStarted = Date.now();
 
     try {
 
@@ -357,21 +423,27 @@ app.post("/ocr", upload.single("medicineImage"), async function (req, res) {
 
         console.log("Starting OCR recognition...");
 
-        worker = await createWorker("eng");
+        console.log(
+            "Uploaded image size:",
+            req.file.size,
+            "bytes"
+        );
 
-        await worker.setParameters({
-            tessedit_pageseg_mode: "6",
-            preserve_interword_spaces: "1"
-        });
+        // START OCR
+        const ocrStarted = Date.now();
 
-        // Read uploaded image
-        const result = await worker.recognize(req.file.buffer);
+        const result = await recognizeImage(req.file.buffer);
+
+        const ocrFinished = Date.now();
 
         const text = String(result.data.text || "").trim();
+
         const confidence = Number(result.data.confidence) || 0;
+
         const lines = result.data.lines || [];
 
         console.log("OCR EXTRACTED TEXT:", text);
+
         console.log("OCR CONFIDENCE:", confidence);
 
         console.log(
@@ -380,23 +452,57 @@ app.post("/ocr", upload.single("medicineImage"), async function (req, res) {
         );
 
         if (!text) {
+
             return res.status(422).json({
                 success: false,
                 error: "No readable text found. Please take another picture."
             });
+
         }
 
-        // Find possible medicine names using the complete OCR text
+        // FIND MEDICINE NAME
+        const matchingStarted = Date.now();
+
         const identification = await findMedicineName(text, lines);
 
-        console.log("OCR MEDICINE IDENTIFICATION:", identification);
+        const matchingFinished = Date.now();
+
+        console.log(
+            "OCR MEDICINE IDENTIFICATION:",
+            identification
+        );
+
+        // PERFORMANCE TIMINGS
+        console.log(
+            "OCR recognition time:",
+            ((ocrFinished - ocrStarted) / 1000).toFixed(2),
+            "seconds"
+        );
+
+        console.log(
+            "Medicine matching time:",
+            ((matchingFinished - matchingStarted) / 1000).toFixed(2),
+            "seconds"
+        );
+
+        console.log(
+            "Total OCR request time:",
+            ((Date.now() - requestStarted) / 1000).toFixed(2),
+            "seconds"
+        );
 
         return res.json({
+
             success: true,
+
             extractedText: text,
+
             suggestedName: identification.suggestedName,
+
             candidates: identification.candidates,
+
             confidence: confidence
+
         });
 
     } catch (error) {
@@ -408,28 +514,9 @@ app.post("/ocr", upload.single("medicineImage"), async function (req, res) {
             error: "Unable to read medicine image."
         });
 
-    } finally {
-
-        if (worker) {
-            await worker.terminate();
-        }
     }
+
 });
-
-
-// DATABASE CONNECTION TEST
-
-
-db.getConnection()
-    .then(connection => {
-        console.log("MySQL database connected!");
-        connection.release();
-    })
-    .catch(error => {
-        console.error("Database connection failed:", error);
-    });
-
-
 // MEDICINE SEARCH
 
 
@@ -779,8 +866,18 @@ app.use(function (error, req, res, next) {
 
 
 // START SERVER
-
-
 app.listen(PORT, () => {
+
     console.log(`Server is running on port ${PORT}`);
+
+    // Initialize Tesseract when the server starts.
+    getOcrWorker().catch(error => {
+
+        console.error(
+            "Tesseract initialization failed:",
+            error
+        );
+
+    });
+
 });
