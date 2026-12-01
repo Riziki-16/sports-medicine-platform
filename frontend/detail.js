@@ -244,6 +244,27 @@ async function showMedicineImage(name) {
 /* DISPLAY CLICKABLE OTHER NAMES */
 function displayOtherNames(result) {
 
+    const otherNamesSection = document.querySelector(".other-names");
+
+    // Always keep the Other Names section visible
+    otherNamesSection.hidden = false;
+
+    // M1–M3 have no approved alternative names in the workbook
+    const isMethod = /^M[1-3]\./i.test(
+        String(result.specific_code || "")
+    );
+
+    if (isMethod) {
+    otherNames.textContent = "—";
+    medicineImageViewer.hidden = true;
+    return;
+}
+
+    // Continue with your existing code below...
+
+    // Show Other Names for ordinary substances
+    otherNamesSection.hidden = false;
+
 
         // Do not display parent Salbutamol names for combination medicines
     const medicineName = String(result.medicine_name || "").trim();
