@@ -10,95 +10,31 @@ const { createWorker } = require("tesseract.js");
 
 const app = express();
 
+app.use(cors());
+app.use(express.json());
+
 const PORT = process.env.PORT || 3000;
 
-// Allow frontend requests
-app.use(cors());
-
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-
-// Serve medicine images
-app.use("/images", express.static(path.join(__dirname, "images")));
-
-// DATABASE CONFIGURATION
-
-
-const databaseConfig = {
-    host: process.env.DB_HOST,
-    user: process.env.DB_USER,
-    password: process.env.DB_PASSWORD,
-    database: process.env.DB_NAME,
-    port: Number(process.env.DB_PORT) || 3306,
-    waitForConnections: true,
-    connectionLimit: 10,
-    queueLimit: 0
-};
-
-// Load SSL certificate if it exists
-const certificatePath = path.join(__dirname, "ca.pem");
-
-if (fs.existsSync(certificatePath)) {
-    databaseConfig.ssl = {
-        ca: fs.readFileSync(certificatePath)
-    };
-} else {
-    console.warn("Warning: ca.pem was not found. Database SSL certificate was not loaded.");
-}
-
-// Create database connection pool
-const db = mysql.createPool(databaseConfig);
-
-// Check database connection
-async function checkDatabaseConnection() {
-    let connection;
-
-    try {
-        connection = await db.getConnection();
-
-        console.log("Database connection successful.");
-
-        return true;
-
-    } catch (error) {
-        console.error("Database connection failed:", error.message);
-
-        return false;
-
-    } finally {
-        if (connection) {
-            connection.release();
-        }
-    }
-}
-
-// OCR WORKER CONFIGURATION
-
-// Reuse one OCR worker instead of creating a new one every time a user scans a medicine.
+// REUSE ONE TESSERACT WORKER
 
 let ocrWorkerPromise = null;
-
-// Queue OCR requests so that the shared worker does not process multiple images at the same time.
 let ocrQueue = Promise.resolve();
 
-// Get the OCR worker
 async function getOcrWorker() {
     if (!ocrWorkerPromise) {
         ocrWorkerPromise = createWorker("eng")
             .then(async (worker) => {
-
                 await worker.setParameters({
                     tessedit_pageseg_mode: "6",
                     preserve_interword_spaces: "1"
                 });
 
-                console.log("OCR worker is ready.");
+                console.log("Tesseract OCR worker is ready.");
 
                 return worker;
             })
             .catch((error) => {
                 ocrWorkerPromise = null;
-
                 throw error;
             });
     }
@@ -106,150 +42,70 @@ async function getOcrWorker() {
     return ocrWorkerPromise;
 }
 
-// Recognize text from an uploaded image
-async function recognizeImage(imageBuffer) {
-
-    const currentTask = ocrQueue.then(async () => {
-
+// Queue scans so one worker handles one image at a time.
+function recognizeImage(imageBuffer) {
+    const task = ocrQueue.then(async () => {
+    try {
         const worker = await getOcrWorker();
+        return await worker.recognize(imageBuffer);
 
-        try {
+    } catch (error) {
+        ocrWorkerPromise = null;
+        throw error;
+    }
+});
 
-            // First attempt: normal text recognition
-            await worker.setParameters({
-                tessedit_pageseg_mode: "6"
-            });
+    ocrQueue = task.then(
+        () => undefined,
+        () => undefined
+    );
 
-            let result = await worker.recognize(imageBuffer);
-
-            let extractedText = result.data.text || "";
-            let confidence = result.data.confidence || 0;
-
-            // If very little text is found, try another
-            // recognition mode that works better with
-            // scattered text on medicine packaging.
-            if (extractedText.trim().length < 4 || confidence < 35) {
-
-                await worker.setParameters({
-                    tessedit_pageseg_mode: "11"
-                });
-
-                const secondResult = await worker.recognize(imageBuffer);
-
-                const secondText = secondResult.data.text || "";
-                const secondConfidence = secondResult.data.confidence || 0;
-
-                // Keep the result that gives more useful text
-                if (
-                    secondText.trim().length > extractedText.trim().length ||
-                    secondConfidence > confidence
-                ) {
-                    result = secondResult;
-                    extractedText = secondText;
-                    confidence = secondConfidence;
-                }
-            }
-
-            // Return worker to its normal recognition mode
-            await worker.setParameters({
-                tessedit_pageseg_mode: "6",
-                preserve_interword_spaces: "1"
-            });
-
-            return {
-                extractedText: extractedText.trim(),
-                confidence: confidence,
-                lines: extractedText
-                    .split(/\r?\n/)
-                    .map(line => line.trim())
-                    .filter(line => line.length > 0)
-            };
-
-        } catch (error) {
-
-            // Reset the worker if recognition fails
-            try {
-                await worker.terminate();
-            } catch (terminationError) {
-                console.error(
-                    "OCR worker termination error:",
-                    terminationError.message
-                );
-            }
-
-            ocrWorkerPromise = null;
-
-            throw error;
-        }
-    });
-
-    // Keep the queue working even if one scan fails
-    ocrQueue = currentTask.catch(() => {});
-
-    return currentTask;
+    return task;
 }
 
 // IMAGE UPLOAD CONFIGURATION
 
 
-const storage = multer.memoryStorage();
-
 const upload = multer({
-    storage: storage,
-
+    storage: multer.memoryStorage(),
     limits: {
         fileSize: 5 * 1024 * 1024
     },
-
     fileFilter: (req, file, callback) => {
-
-        if (file.mimetype && file.mimetype.startsWith("image/")) {
+        if (file.mimetype.startsWith("image/")) {
             callback(null, true);
-
         } else {
-            callback(new Error("Only image files are allowed."));
+            callback(new Error("Only image files are allowed"));
         }
     }
 });
 
 
-app.get("/", (req, res) => {
-    res.send("Clean Sport Kenya API is running.");
-});
+// MEDICINE IMAGES
 
-//FIND MEDICINE IMAGE
+app.use("/images", express.static(path.join(__dirname, "images")));
 
+const imageFolder = path.join(__dirname, "images");
 
-app.get("/find-image", (req, res) => {
+function normalizeImageName(name) {
+    return name
+        .toLowerCase()
+        .replace(/\.[^.]+$/, "")
+        .replace(/[^a-z0-9]/g, "");
+}
+
+app.get("/find-image", async function (req, res) {
+
+    const medicineName = req.query.name;
+
+    if (!medicineName) {
+        return res.status(400).json({
+            error: "Medicine name is required"
+        });
+    }
 
     try {
-
-        const medicineName = req.query.name;
-
-        if (!medicineName) {
-            return res.status(400).json({
-                success: false,
-                message: "Medicine name is required."
-            });
-        }
-
-        const normalizedName = medicineName
-            .toLowerCase()
-            .trim()
-            .replace(/[^a-z0-9]/g, "");
-
-        const imageFolder = path.join(__dirname, "images");
-
-        // Alternative names for medicine images
-        const imageAliases = {
-            betapyn: ["betayn"],
-            betayn: ["betapyn"]
-        };
-
-        const possibleNames = [
-            normalizedName,
-            ...(imageAliases[normalizedName] || [])
-        ];
+        const files = await fs.promises.readdir(imageFolder);
 
         const allowedExtensions = [
             ".jpg",
@@ -259,109 +115,99 @@ app.get("/find-image", (req, res) => {
             ".gif"
         ];
 
-        let foundImage = null;
+        const imageFiles = files.filter(file =>
+            allowedExtensions.includes(path.extname(file).toLowerCase())
+        );
 
-        for (const name of possibleNames) {
+        const searchName = normalizeImageName(medicineName);
 
-            for (const extension of allowedExtensions) {
+        const aliases = {
+            betapyn: ["betayn"]
+        };
 
-                const imageFile = name + extension;
+        const possibleNames = [
+            searchName,
+            ...(aliases[searchName] || [])
+        ];
 
-                const imagePath = path.join(imageFolder, imageFile);
+        const matchedImage = imageFiles.find(file =>
+            possibleNames.includes(normalizeImageName(file))
+        );
 
-                if (fs.existsSync(imagePath)) {
-                    foundImage = imageFile;
-                    break;
-                }
-            }
-
-            if (foundImage) {
-                break;
-            }
-        }
-
-        if (!foundImage) {
+        if (!matchedImage) {
             return res.status(404).json({
-                success: false,
-                message: "Medicine image not found."
+                error: "Medicine image not found",
+                medicine: medicineName
             });
         }
 
-        return res.json({
-            success: true,
-            imageUrl: "/images/" + foundImage,
-            fileName: foundImage
+        res.json({
+            imageUrl: "/images/" + encodeURIComponent(matchedImage),
+            fileName: matchedImage
         });
 
     } catch (error) {
+        console.error("Image search error:", error);
 
-        console.error("Find image error:", error.message);
-
-        return res.status(500).json({
-            success: false,
-            message: "Could not find medicine image."
+        res.status(500).json({
+            error: "Unable to search medicine images"
         });
     }
 });
-// ========================================
-// MEDICINE NAME NORMALIZATION
-// ========================================
+
+// DATABASE CONNECTION
+
+
+const db = mysql.createPool({
+    host: process.env.DB_HOST,
+    user: process.env.DB_USER,
+    password: process.env.DB_PASSWORD,
+    database: process.env.DB_NAME,
+    port: Number(process.env.DB_PORT),
+    ssl: {
+        ca: fs.readFileSync(__dirname + "/ca.pem")
+    },
+    waitForConnections: true,
+    connectionLimit: 10,
+    queueLimit: 0
+});
+
+app.get("/", function (req, res) {
+    res.send("Sports Medicine API is running!");
+});
+
+
+// OCR TEXT NORMALIZATION
+
 
 function normalizeMedicineName(name) {
-
-    if (!name) {
-        return "";
-    }
-
-    return String(name)
+    return String(name || "")
         .toLowerCase()
-        .trim()
         .replace(/[^a-z0-9]/g, "");
 }
 
-// Convert text into individual words
-function getWords(text) {
 
-    if (!text) {
-        return [];
-    }
-
-    return String(text)
-        .toLowerCase()
-        .replace(/[^a-z0-9\s]/g, " ")
-        .split(/\s+/)
-        .filter(word => word.length > 0);
-}
-
-// ========================================
 // LEVENSHTEIN DISTANCE
-// ========================================
+// Used to identify possible OCR spelling errors
 
-// Measures how many character changes are needed
-// to turn one word into another.
-
-function levenshteinDistance(first, second) {
+function levenshteinDistance(a, b) {
 
     const matrix = [];
 
-    for (let i = 0; i <= second.length; i++) {
+    for (let i = 0; i <= b.length; i++) {
         matrix[i] = [i];
     }
 
-    for (let j = 0; j <= first.length; j++) {
+    for (let j = 0; j <= a.length; j++) {
         matrix[0][j] = j;
     }
 
-    for (let i = 1; i <= second.length; i++) {
+    for (let i = 1; i <= b.length; i++) {
+        for (let j = 1; j <= a.length; j++) {
 
-        for (let j = 1; j <= first.length; j++) {
-
-            if (second.charAt(i - 1) === first.charAt(j - 1)) {
-
+            if (b.charAt(i - 1) === a.charAt(j - 1)) {
                 matrix[i][j] = matrix[i - 1][j - 1];
-
             } else {
-
                 matrix[i][j] = Math.min(
                     matrix[i - 1][j - 1] + 1,
                     matrix[i][j - 1] + 1,
@@ -371,450 +217,306 @@ function levenshteinDistance(first, second) {
         }
     }
 
-    return matrix[second.length][first.length];
+    return matrix[b.length][a.length];
 }
-// ========================================
-// GET AVAILABLE MEDICINE NAME SOURCES
-// ========================================
 
-async function getMedicineNameSources() {
+// CACHE MEDICINE NAMES
 
-    const [columns] = await db.query(`
-        SELECT TABLE_NAME, COLUMN_NAME
-        FROM INFORMATION_SCHEMA.COLUMNS
-        WHERE TABLE_SCHEMA = DATABASE()
+let knownMedicineNamesCache = null;
+let knownMedicineNamesCacheTime = 0;
+
+const MEDICINE_NAMES_CACHE_TTL = 5 * 60 * 1000;
+
+async function getKnownMedicineNames() {
+
+    const now = Date.now();
+
+    if (
+        knownMedicineNamesCache &&
+        now - knownMedicineNamesCacheTime < MEDICINE_NAMES_CACHE_TTL
+    ) {
+        return knownMedicineNamesCache;
+    }
+
+    const [knownNames] = await db.query(`
+
+        SELECT medicine_name AS name, 'medicine' AS source
+        FROM medicines
+        WHERE medicine_name IS NOT NULL
+        AND TRIM(medicine_name) <> ''
+
+        UNION ALL
+
+        SELECT brand_name AS name, 'brand' AS source
+        FROM brands
+        WHERE brand_name IS NOT NULL
+        AND TRIM(brand_name) <> ''
+
+        UNION ALL
+
+        SELECT other_name AS name, 'substance name' AS source
+        FROM substance_names
+        WHERE other_name IS NOT NULL
+        AND TRIM(other_name) <> ''
+
+        UNION ALL
+
+        SELECT sub_chemical_name AS name, 'sub-chemical name' AS source
+        FROM sub_chemical_names
+        WHERE sub_chemical_name IS NOT NULL
+        AND TRIM(sub_chemical_name) <> ''
+
     `);
 
-    const availableColumns = new Set(
-        columns.map(column =>
-            column.TABLE_NAME + "." + column.COLUMN_NAME
-        )
-    );
+    knownMedicineNamesCache = knownNames;
+    knownMedicineNamesCacheTime = now;
 
-    // Only use these known database tables and columns
-    const possibleSources = [
-        {
-            table: "medicines",
-            column: "medicine_name",
-            type: "medicine"
-        },
-        {
-            table: "brands",
-            column: "brand_name",
-            type: "brand"
-        },
-        {
-            table: "substances",
-            column: "chemical_name",
-            type: "substance"
-        },
-        {
-            table: "substance_names",
-            column: "other_name",
-            type: "substance alias"
-        },
-        {
-            table: "sub_chemical_names",
-            column: "sub_chemical_name",
-            type: "sub-chemical name"
-        }
-    ];
-
-    return possibleSources.filter(source =>
-        availableColumns.has(
-            source.table + "." + source.column
-        )
-    );
+    return knownMedicineNamesCache;
 }
 
-// LOAD MEDICINE NAMES
 
-async function loadMedicineNames() {
-
-    const sources = await getMedicineNameSources();
-
-    if (sources.length === 0) {
-        throw new Error(
-            "No supported medicine-name columns were found in the database."
-        );
-    }
-
-    const queries = sources.map(source => {
-
-        return `
-            SELECT
-                ${source.column} AS medicine_name,
-                '${source.type}' AS source_type
-            FROM ${source.table}
-            WHERE ${source.column} IS NOT NULL
-            AND TRIM(${source.column}) <> ''
-        `;
-    });
-
-    const combinedQuery = queries.join(" UNION ALL ");
-
-    const [rows] = await db.query(combinedQuery);
-
-    return rows
-        .filter(row => row.medicine_name)
-        .map(row => ({
-            name: String(row.medicine_name).trim(),
-            normalized: normalizeMedicineName(row.medicine_name),
-            source: row.source_type
-        }))
-        .filter(row => row.normalized.length > 0);
-}
-// ========================================
-// EXACT MEDICINE NAME MATCHING
-// ========================================
-
-function findExactMatches(ocrText, medicineNames) {
-
-    const words = getWords(ocrText);
-
-    const matches = [];
-
-    for (const medicine of medicineNames) {
-
-        const medicineWords = getWords(medicine.name);
-
-        if (medicineWords.length === 0) {
-            continue;
-        }
-
-        const phraseLength = medicineWords.length;
-
-        for (let i = 0; i <= words.length - phraseLength; i++) {
-
-            const phrase = words
-                .slice(i, i + phraseLength)
-                .join("");
-
-            const medicinePhrase = medicineWords.join("");
-
-            if (phrase === medicinePhrase) {
-
-                matches.push({
-                    name: medicine.name,
-                    normalized: medicine.normalized,
-                    source: medicine.source,
-                    matchType: "exact",
-                    distance: 0
-                });
-
-                break;
-            }
-        }
-    }
-
-    return matches;
-}
-
-// ========================================
-// GROUP MATCHES
-// ========================================
-
-function groupMedicineMatches(matches) {
-
-    const grouped = new Map();
-
-    for (const match of matches) {
-
-        const key = match.normalized;
-
-        if (!grouped.has(key)) {
-
-            grouped.set(key, {
-                name: match.name,
-                normalized: match.normalized,
-                sources: [],
-                matchType: match.matchType,
-                distance: match.distance
-            });
-        }
-
-        const existing = grouped.get(key);
-
-        if (!existing.sources.includes(match.source)) {
-            existing.sources.push(match.source);
-        }
-
-        if (match.distance < existing.distance) {
-            existing.distance = match.distance;
-            existing.matchType = match.matchType;
-        }
-    }
-
-    return Array.from(grouped.values());
-}
-
-// FUZZY MEDICINE NAME MATCHING
-
-
-function findFuzzyMatches(ocrText, medicineNames) {
-
-    const words = getWords(ocrText);
-
-    const matches = [];
-
-    for (const medicine of medicineNames) {
-
-        const medicineWords = getWords(medicine.name);
-
-        if (medicineWords.length === 0) {
-            continue;
-        }
-
-        const normalizedName = medicine.normalized;
-
-        // Avoid unreliable fuzzy matches for very short names
-        if (normalizedName.length < 5) {
-            continue;
-        }
-
-        const phraseLength = medicineWords.length;
-
-        let bestDistance = Infinity;
-
-        for (let i = 0; i <= words.length - phraseLength; i++) {
-
-            const phrase = words
-                .slice(i, i + phraseLength)
-                .join("");
-
-            const distance = levenshteinDistance(
-                phrase,
-                normalizedName
-            );
-
-            if (distance < bestDistance) {
-                bestDistance = distance;
-            }
-        }
-
-        const allowedDistance =
-            normalizedName.length >= 8 ? 2 : 1;
-
-        if (bestDistance <= allowedDistance) {
-
-            matches.push({
-                name: medicine.name,
-                normalized: medicine.normalized,
-                source: medicine.source,
-                matchType: "possible",
-                distance: bestDistance
-            });
-        }
-    }
-
-    // Show the closest matches first
-    matches.sort((a, b) => a.distance - b.distance);
-
-    return matches;
-}
-
-// REMOVE DUPLICATE CANDIDATES
-
-
-function removeDuplicateMatches(matches) {
-
-    const grouped = groupMedicineMatches(matches);
-
-    return grouped.sort((a, b) => {
-
-        if (a.distance !== b.distance) {
-            return a.distance - b.distance;
-        }
-
-        return a.name.localeCompare(b.name);
-    });
-}
 // FIND MEDICINE NAME FROM OCR TEXT
 
-async function findMedicineName(ocrText, lines = []) {
+async function findMedicineName(ocrText, lines) {
 
-    const textToCheck = String(ocrText || "").trim();
+    const knownNames = await getKnownMedicineNames();
 
-    const fallbackText = Array.isArray(lines)
-        ? lines.join(" ").trim()
+    const lineText = (lines || [])
+        .map(line => line.text || "")
+        .join(" ");
+
+    const fullText = `${ocrText || ""} ${lineText}`;
+
+    const normalizedText = normalizeMedicineName(fullText);
+
+    const words = fullText.toLowerCase().match(/[a-z0-9]+/g) || [];
+
+    console.log("FULL OCR TEXT:", fullText);
+
+    console.log(
+        "TRUMOL DATABASE CHECK:",
+        knownNames.filter(item =>
+            normalizeMedicineName(item.name) === "trumol"
+        )
+    );
+
+    const uniqueNames = new Map();
+
+    knownNames.forEach(item => {
+
+        const originalName = String(item.name || "").trim();
+
+        const normalizedName = normalizeMedicineName(originalName);
+
+        if (
+            normalizedName.length >= 3 &&
+            !uniqueNames.has(normalizedName)
+        ) {
+            uniqueNames.set(normalizedName, {
+                name: originalName,
+                normalized: normalizedName,
+                source: item.source
+            });
+        }
+    });
+
+    const exactMatches = [];
+    const possibleMatches = [];
+
+    for (const item of uniqueNames.values()) {
+
+        const normalizedName = item.normalized;
+
+        if (normalizedText.includes(normalizedName)) {
+
+            exactMatches.push({
+                name: item.name,
+                source: item.source,
+                score: 100
+            });
+
+            continue;
+        }
+
+        let closestDistance = Infinity;
+
+        for (let i = 0; i < words.length; i++) {
+
+            for (
+                let size = 1;
+                size <= 4 && i + size <= words.length;
+                size++
+            ) {
+
+                const phrase = words.slice(i, i + size).join("");
+
+                const distance = levenshteinDistance(
+                    normalizedName,
+                    phrase
+                );
+
+                if (distance < closestDistance) {
+                    closestDistance = distance;
+                }
+            }
+        }
+
+        const allowedErrors = normalizedName.length >= 8 ? 2 : 1;
+
+        if (
+            closestDistance > 0 &&
+            closestDistance <= allowedErrors
+        ) {
+
+            possibleMatches.push({
+                name: item.name,
+                source: item.source,
+                score: Math.max(
+                    0,
+                    Math.round(
+                        100 - (closestDistance / normalizedName.length) * 100
+                    )
+                )
+            });
+        }
+    }
+
+    const uniqueExactMatches = [
+        ...new Map(
+            exactMatches.map(item => [
+                normalizeMedicineName(item.name),
+                item
+            ])
+        ).values()
+    ];
+
+    possibleMatches.sort((a, b) => b.score - a.score);
+
+    const suggestedName = uniqueExactMatches.length > 0
+        ? uniqueExactMatches[0].name
         : "";
 
-    const finalText = textToCheck || fallbackText;
-
-    if (!finalText) {
-
-        return {
-            databaseChecked: false,
-            identified: false,
-            suggestedName: null,
-            matchedSource: null,
-            candidates: [],
-            message: "No readable text was found."
-        };
-    }
-
-    // Load names from the database
-    const medicineNames = await loadMedicineNames();
-
-    // First check for exact matches
-    const exactMatches = findExactMatches(
-        finalText,
-        medicineNames
-    );
-
-    if (exactMatches.length > 0) {
-
-        const candidates = removeDuplicateMatches(
-            exactMatches
-        );
-
-        const firstMatch = candidates[0];
-
-        return {
-            databaseChecked: true,
-            identified: true,
-            suggestedName: firstMatch.name,
-            matchedSource: firstMatch.sources,
-            candidates: candidates,
-            message: "Medicine name matched with the database."
-        };
-    }
-
-    // If no exact match exists, check possible matches
-    const fuzzyMatches = findFuzzyMatches(
-        finalText,
-        medicineNames
-    );
-
-    const candidates = removeDuplicateMatches(
-        fuzzyMatches
-    ).slice(0, 5);
-
     return {
-        databaseChecked: true,
-        identified: false,
-        suggestedName: candidates.length > 0
-            ? candidates[0].name
-            : null,
-        matchedSource: null,
-        candidates: candidates,
-        message: candidates.length > 0
-            ? "Possible medicine matches were found."
-            : "No matching medicine was found in the database."
+        suggestedName: suggestedName,
+
+        candidates: [
+            ...uniqueExactMatches,
+            ...possibleMatches
+        ].slice(0, 5)
     };
 }
 
-// OCR MEDICINE SCANNING ROUTE
+// MEDICINE IMAGE TEXT RECOGNITION
 
+app.post("/ocr", upload.single("medicineImage"), async function (req, res) {
 
-app.post("/ocr", upload.single("medicineImage"), async (req, res) => {
+    const requestStarted = Date.now();
 
     try {
 
-        // Check whether an image was uploaded
         if (!req.file) {
-
             return res.status(400).json({
                 success: false,
-                message: "Please capture or upload a medicine image."
+                error: "Please capture a medicine image."
             });
         }
 
-        console.log("Medicine image received.");
+        console.log("Starting OCR recognition...");
 
-        // Extract text from the image
-        const ocrResult = await recognizeImage(req.file.buffer);
+        console.log(
+            "Uploaded image size:",
+            req.file.size,
+            "bytes"
+        );
 
-        const extractedText = ocrResult.extractedText;
+        // START OCR
+        const ocrStarted = Date.now();
 
-        const confidence = ocrResult.confidence;
+        const result = await recognizeImage(req.file.buffer);
 
-        console.log("OCR extracted text:", extractedText);
+        const ocrFinished = Date.now();
 
-        console.log("OCR confidence:", confidence);
+        const text = String(result.data.text || "").trim();
 
-        // Check whether readable text was extracted
-        if (!extractedText) {
+        const confidence = Number(result.data.confidence) || 0;
 
-            return res.json({
-                success: true,
-                databaseChecked: false,
-                identified: false,
-                extractedText: "",
-                suggestedName: null,
-                matchedSource: null,
-                candidates: [],
-                confidence: confidence,
-                message: "No readable text was found in the image. Try taking a clearer photograph."
+        const lines = result.data.lines || [];
+
+        console.log("OCR EXTRACTED TEXT:", text);
+
+        console.log("OCR CONFIDENCE:", confidence);
+
+        console.log(
+            "OCR INDIVIDUAL LINES:",
+            lines.map(line => line.text)
+        );
+
+        if (!text) {
+
+            return res.status(422).json({
+                success: false,
+                error: "No readable text found. Please take another picture."
             });
+
         }
 
-        // Match the extracted text against database names
-        let medicineResult;
+        // FIND MEDICINE NAME
+        const matchingStarted = Date.now();
 
-        try {
+        const identification = await findMedicineName(text, lines);
 
-            medicineResult = await findMedicineName(
-                extractedText,
-                ocrResult.lines
-            );
+        const matchingFinished = Date.now();
 
-        } catch (databaseError) {
+        console.log(
+            "OCR MEDICINE IDENTIFICATION:",
+            identification
+        );
 
-            console.error(
-                "Medicine database matching failed:",
-                databaseError.message
-            );
+        // PERFORMANCE TIMINGS
+        console.log(
+            "OCR recognition time:",
+            ((ocrFinished - ocrStarted) / 1000).toFixed(2),
+            "seconds"
+        );
 
-            // OCR succeeded, but database matching failed
-            return res.json({
-                success: true,
-                databaseChecked: false,
-                identified: false,
-                extractedText: extractedText,
-                suggestedName: null,
-                matchedSource: null,
-                candidates: [],
-                confidence: confidence,
-                databaseError: databaseError.message,
-                message: "Text was extracted, but the medicine database could not be checked."
-            });
-        }
+        console.log(
+            "Medicine matching time:",
+            ((matchingFinished - matchingStarted) / 1000).toFixed(2),
+            "seconds"
+        );
 
-        // Return OCR and medicine identification results
+        console.log(
+            "Total OCR request time:",
+            ((Date.now() - requestStarted) / 1000).toFixed(2),
+            "seconds"
+        );
+
         return res.json({
 
             success: true,
 
-            databaseChecked: medicineResult.databaseChecked,
+            extractedText: text,
 
-            identified: medicineResult.identified,
+            suggestedName: identification.suggestedName,
 
-            extractedText: extractedText,
+            candidates: identification.candidates,
 
-            suggestedName: medicineResult.suggestedName,
+            confidence: confidence
 
-            matchedSource: medicineResult.matchedSource,
-
-            candidates: medicineResult.candidates,
-
-            confidence: confidence,
-
-            message: medicineResult.message
         });
 
     } catch (error) {
 
-        console.error("OCR scanning error:", error);
+        console.error("OCR ERROR:", error);
 
         return res.status(500).json({
             success: false,
-            message: "An error occurred while processing the medicine image.",
-            error: error.message
+            error: "Unable to read medicine image."
         });
-    }
-});
 
+    }
+
+});
 // MEDICINE SEARCH
 
 
@@ -1141,78 +843,41 @@ GROUP BY
     }
 });
 
-// GLOBAL ERROR HANDLING
 
-app.use((error, req, res, next) => {
+// ERROR HANDLER
+
+
+app.use(function (error, req, res, next) {
 
     console.error("Server error:", error);
 
-    if (res.headersSent) {
-        return next(error);
-    }
-
-    // Handle image upload errors
     if (error instanceof multer.MulterError) {
-
-        if (error.code === "LIMIT_FILE_SIZE") {
-
-            return res.status(400).json({
-                success: false,
-                error: "Image upload failed. Please use an image under 5MB."
-            });
-        }
-
         return res.status(400).json({
             success: false,
-            error: error.message
+            error: "Image upload failed. Please use an image under 5MB."
         });
     }
 
-    // Handle invalid image files
-    if (error.message === "Only image files are allowed.") {
-
-        return res.status(400).json({
-            success: false,
-            error: error.message
-        });
-    }
-
-    // Handle other errors
-    return res.status(500).json({
+    res.status(400).json({
         success: false,
         error: error.message || "Something went wrong."
     });
 });
 
+
 // START SERVER
+app.listen(PORT, () => {
 
+    console.log(`Server is running on port ${PORT}`);
 
-app.listen(PORT, async () => {
-
-    console.log("----------------------------------");
-    console.log("Clean Sport Kenya API is running.");
-    console.log("Port:", PORT);
-    console.log("----------------------------------");
-
-    // Check database connection
-    await checkDatabaseConnection();
-
-    // Initialize OCR worker
-    try {
-
-        await getOcrWorker();
-
-        console.log("OCR service initialized successfully.");
-
-    } catch (error) {
+    // Initialize Tesseract when the server starts.
+    getOcrWorker().catch(error => {
 
         console.error(
-            "OCR initialization failed:",
-            error.message
+            "Tesseract initialization failed:",
+            error
         );
 
-        console.log(
-            "The OCR worker will try to initialize when needed."
-        );
-    }
+    });
+
 });
